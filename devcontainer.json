@@ -1,0 +1,9 @@
+{
+  "name": "jira-sprints",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "postCreateCommand": "pip install -r requirements.txt",
+  "secrets": {
+    "JIRA_EMAIL": { "description": "Email da conta Atlassian" },
+    "JIRA_API_TOKEN": { "description": "API token (https://id.atlassian.com/manage-profile/security/api-tokens)" }
+  }
+}
