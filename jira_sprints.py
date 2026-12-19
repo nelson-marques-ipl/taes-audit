@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Extrai sprints e user stories fechadas de vários spaces (projetos/boards) do Jira Cloud.
+"""Extrai sprints e user stories fechadas de vários boards do Jira Cloud.
 
 Uso:
     export JIRA_EMAIL=...  JIRA_API_TOKEN=...
     python jira_sprints.py spaces.json
+
+O JSON de entrada contém os URLs dos boards: {"boards": ["https://.../boards/1", ...]}
+Todas as datas são devolvidas só como data (YYYY-MM-DD) no fuso horário de Lisboa.
 """
 import argparse
-import csv
 import json
 import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, date
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+from zoneinfo import ZoneInfo
 
 import requests
 
+LISBON = ZoneInfo("Europe/Lisbon")
 DEFAULT_TYPES = "Story,User Story,História"
 
 
@@ -54,136 +58,101 @@ class Jira:
 
 
 # ---------- helpers ----------
-def parse_space_url(url):
+def parse_board_url(url):
     p = urlparse(url)
     base = f"{p.scheme}://{p.netloc}"
-    m = re.search(r"/projects/([A-Za-z0-9_]+)", p.path)
-    project = m.group(1) if m else None
     m = re.search(r"/boards/(\d+)", p.path)
-    board = int(m.group(1)) if m else None
-    if board is None:
-        rv = parse_qs(p.query).get("rapidView")
-        board = int(rv[0]) if rv else None
-    return base, project, board
+    if m:
+        return base, int(m.group(1))
+    rv = parse_qs(p.query).get("rapidView")
+    if rv:
+        return base, int(rv[0])
+    raise ValueError("o URL não é de um board (falta /boards/<id>)")
 
 
-def parse_dt(s):
+def to_lisbon_date(s):
+    """Converte um timestamp do Jira para a data (date) em Lisboa."""
     if not s:
         return None
     s = re.sub(r"\.\d+", "", s)
-    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z")
+    dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z")
+    return dt.astimezone(LISBON).date()
 
 
-def fmt(s):
-    return s[:16].replace("T", " ") if s else ""
+def iso(d):
+    return d.isoformat() if isinstance(d, date) else None
 
 
-def get_boards(jira, project, board_id):
-    if board_id:
-        b = jira.get(f"/rest/agile/1.0/board/{board_id}")
-        return [b]
-    if not project:
-        raise ValueError("URL sem projeto nem board — não consigo identificar o space")
-    return list(jira.paginate("/rest/agile/1.0/board", type="scrum", projectKeyOrId=project))
-
-
-def closed_stories(jira, sprint, types, use_resolution_filter):
-    complete = parse_dt(sprint.get("completeDate"))
-    out = []
-    for i in jira.paginate(
-        f"/rest/agile/1.0/sprint/{sprint['id']}/issue",
-        key="issues",
-        fields="summary,issuetype,status,resolutiondate",
-    ):
-        f = i["fields"]
-        if f["issuetype"]["name"].lower() not in types:
-            continue
-        if f["status"]["statusCategory"]["key"] != "done":
-            continue
-        if use_resolution_filter and complete:
-            res = parse_dt(f.get("resolutiondate"))
-            if not res or res > complete:
-                continue  # fechada depois do fim da sprint
-        out.append({"key": i["key"], "title": f["summary"]})
-    return out
+def closed_stories(jira, board_id, sprint, types):
+    """Stories fechadas na sprint, com o mesmo critério do Sprint Report / burndown
+    do Jira (lista "Completed issues"). Usa o endpoint interno do Jira Software."""
+    data = jira.get(
+        "/rest/greenhopper/1.0/rapid/charts/sprintreport",
+        rapidViewId=board_id, sprintId=sprint["id"])
+    completed = data.get("contents", {}).get("completedIssues", [])
+    return [
+        {"key": i["key"], "title": i.get("summary") or i.get("summaryHtml", "")}
+        for i in completed
+        if (i.get("typeName") or "").lower() in types
+    ]
 
 
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("spaces_file", help="JSON com os URLs dos spaces")
-    ap.add_argument("--out", default="output", help="pasta de saída")
+    ap.add_argument("boards_file", help="JSON com os URLs dos boards")
+    ap.add_argument("--out", default="output/sprints.json", help="ficheiro JSON de saída")
     ap.add_argument("--issue-types", default=DEFAULT_TYPES,
                     help=f"tipos considerados user story (default: {DEFAULT_TYPES})")
-    ap.add_argument("--no-resolution-filter", action="store_true",
-                    help="não filtrar stories resolvidas depois do fim da sprint")
     args = ap.parse_args()
 
     email, token = os.getenv("JIRA_EMAIL"), os.getenv("JIRA_API_TOKEN")
     if not email or not token:
         sys.exit("Define JIRA_EMAIL e JIRA_API_TOKEN (Codespaces secrets ou variáveis de ambiente).")
 
-    cfg = json.loads(Path(args.spaces_file).read_text(encoding="utf-8"))
-    urls = cfg["spaces"] if isinstance(cfg, dict) else cfg
+    cfg = json.loads(Path(args.boards_file).read_text(encoding="utf-8"))
+    urls = cfg if isinstance(cfg, list) else cfg.get("boards") or cfg.get("spaces") or []
     types = {t.strip().lower() for t in args.issue_types.split(",")}
 
-    results, clients = [], {}
+    clients, results = {}, []
     for url in urls:
         try:
-            base, project, board_id = parse_space_url(url)
+            base, board_id = parse_board_url(url)
             jira = clients.setdefault(base, Jira(base, email, token))
-            boards = get_boards(jira, project, board_id)
+            board = jira.get(f"/rest/agile/1.0/board/{board_id}")
+            raw_sprints = list(jira.paginate(
+                f"/rest/agile/1.0/board/{board_id}/sprint",
+                state="active,closed,future"))
         except Exception as e:
             print(f"[ERRO] {url}: {e}", file=sys.stderr)
             continue
 
-        for b in boards:
-            print(f"→ {url} | board {b['id']} ({b.get('name')})")
-            try:
-                sprints = list(jira.paginate(
-                    f"/rest/agile/1.0/board/{b['id']}/sprint",
-                    state="active,closed,future"))
-            except requests.HTTPError as e:
-                print(f"  [AVISO] board {b['id']} sem sprints ({e})", file=sys.stderr)
-                continue
-            for sp in sprints:
-                stories = closed_stories(jira, sp, types, not args.no_resolution_filter)
-                results.append({
-                    "space_url": url,
-                    "board_id": b["id"],
-                    "board_name": b.get("name"),
-                    "sprint_id": sp["id"],
-                    "title": sp["name"],
-                    "state": sp["state"],
-                    "start_date": sp.get("startDate"),
-                    "end_date": sp.get("endDate"),
-                    "actual_start_date": sp.get("startDate"),
-                    "actual_end_date": sp.get("completeDate"),
-                    "closed_stories": stories,
-                })
-                print(f"  {sp['name']}: {len(stories)} stories fechadas")
+        print(f"→ board {board_id} ({board.get('name')})")
+        sprints = []
+        for sp in raw_sprints:
+            stories = closed_stories(jira, board_id, sp, types)
+            sprints.append({
+                "sprint_id": sp["id"],
+                "title": sp["name"],
+                "state": sp["state"],
+                "start_date": iso(to_lisbon_date(sp.get("startDate"))),
+                "end_date": iso(to_lisbon_date(sp.get("endDate"))),
+                "actual_end_date": iso(to_lisbon_date(sp.get("completeDate"))),
+                "closed_stories": stories,
+            })
+            print(f"  {sp['name']}: {len(stories)} stories fechadas")
+
+        results.append({
+            "board_url": url,
+            "board_id": board_id,
+            "board_name": board.get("name"),
+            "sprints": sprints,
+        })
 
     out = Path(args.out)
-    out.mkdir(exist_ok=True)
-    (out / "sprints.json").write_text(
-        json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    cols = ["space_url", "board", "sprint", "estado", "data_inicio", "data_fim",
-            "data_inicio_real", "data_fim_real", "story_key", "story_titulo"]
-    with open(out / "sprints.csv", "w", newline="", encoding="utf-8-sig") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
-        for r in results:
-            base = [r["space_url"], r["board_name"], r["title"], r["state"],
-                    fmt(r["start_date"]), fmt(r["end_date"]),
-                    fmt(r["actual_start_date"]), fmt(r["actual_end_date"])]
-            if r["closed_stories"]:
-                for s in r["closed_stories"]:
-                    w.writerow(base + [s["key"], s["title"]])
-            else:
-                w.writerow(base + ["", ""])
-
-    print(f"\nConcluído: {len(results)} sprints → {out/'sprints.json'} e {out/'sprints.csv'}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nConcluído: {len(results)} boards → {out}")
 
 
 if __name__ == "__main__":
